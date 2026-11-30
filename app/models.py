@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 MAX_SHOTS = 24
 MAX_RECORDINGS = 12
+MAX_BATCH_OPERATIONS = 24
 
 SAMPLE_PAYLOAD = {
     "title": "第三集 重剪版",
@@ -129,6 +130,95 @@ class TrackCreate(BaseModel):
 
 class ConfirmIn(BaseModel):
     shot_id: int = Field(gt=0, description="要把该录音钉在哪个镜头")
+
+    model_config = ConfigDict(
+        json_schema_extra={"examples": [{"recording_id": 1, "shot_id": 1}]}
+    )
+
+
+class BatchConfirmIn(BaseModel):
+    """One operation in a batch: pin a recording to a shot."""
+
+    op: Literal["confirm"] = Field(description="操作类型：确认")
+    recording_id: int = Field(gt=0, description="录音 ID")
+    shot_id: int = Field(gt=0, description="镜头 ID")
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [{"op": "confirm", "recording_id": 1, "shot_id": 1}]
+        },
+    )
+
+
+class BatchUndoIn(BaseModel):
+    """One operation in a batch: drop a recording's confirmation."""
+
+    op: Literal["undo"] = Field(description="操作类型：撤销")
+    recording_id: int = Field(gt=0, description="录音 ID")
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"examples": [{"op": "undo", "recording_id": 1}]},
+    )
+
+
+BatchOperation = Annotated[
+    Union[BatchConfirmIn, BatchUndoIn], Field(discriminator="op")
+]
+
+
+class BatchApplyIn(BaseModel):
+    """Confirm and/or undo several pairings as one schedule pass.
+
+    Operations run in list order.  Each one sees the pairings left by the ones
+    before it that succeeded; a rejected operation is recorded and the batch
+    carries on from the pairings it had just before that operation.
+    """
+
+    operations: list[BatchOperation] = Field(
+        min_length=1,
+        max_length=MAX_BATCH_OPERATIONS,
+        description=f"按顺序执行的操作，最多 {MAX_BATCH_OPERATIONS} 笔",
+    )
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "operations": [
+                        {"op": "undo", "recording_id": 1},
+                        {"op": "confirm", "recording_id": 1, "shot_id": 1},
+                    ]
+                }
+            ]
+        }
+    )
+
+
+class BatchOpResultOut(BaseModel):
+    index: int = Field(description="操作在请求列表中的下标，从 0 开始")
+    op: Literal["confirm", "undo"]
+    recording_id: int
+    shot_id: int | None = Field(
+        default=None, description="确认操作的镜头 ID；撤销为 null"
+    )
+    ok: bool
+    reason: str | None = Field(
+        default=None, description="被拒原因；成功为 null"
+    )
+    confirmed_shot_id: int | None = Field(
+        default=None,
+        description="处理该笔之前的确认值（被拒时即保留的搭配）；撤销前为已确认镜头",
+    )
+
+
+class BatchApplyOut(BaseModel):
+    track_id: int
+    applied_count: int = Field(description="成功落库的操作笔数")
+    rejected_count: int
+    results: list[BatchOpResultOut]
+    plan: PlanOut = Field(description="整批提交后重新出单的排轨结果")
 
 
 class ShotOut(BaseModel):

@@ -10,7 +10,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tracks (
@@ -66,11 +66,17 @@ def utc_now() -> str:
 class Database:
     def __init__(self, path: str):
         self.path = path
+        # Test/ops hook: called right before a batch commit is issued.  If it
+        # raises, the transaction is rolled back.  ``None`` in normal use.
+        self.before_commit: Callable[[sqlite3.Connection], None] | None = None
 
     def connect(self) -> sqlite3.Connection:
         if self.path != ":memory:":
             Path(self.path).expanduser().parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.path, timeout=15)
+        # FastAPI closes a sync dependency's generator from a thread-pool
+        # thread that need not be the one that opened it; each connection is
+        # still private to one request, so relaxing the thread check is safe.
+        conn = sqlite3.connect(self.path, timeout=15, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA journal_mode = WAL")
@@ -263,3 +269,49 @@ def set_confirmation(
             "UPDATE recordings SET confirmed_shot_id = ? WHERE id = ?",
             (shot_id, recording_id),
         )
+
+
+def apply_confirmations(
+    conn: sqlite3.Connection,
+    working: dict[int, int | None],
+    before_commit: Callable[[sqlite3.Connection], None] | None = None,
+    *,
+    in_transaction: bool = False,
+) -> None:
+    """Write every changed pairing in a single transaction.
+
+    ``working`` maps recording id -> confirmed shot id (``None`` = cleared) for
+    the recordings this batch touched.  Nothing is written until the whole
+    schedule is known to fit, and one failing write rolls the lot back, so the
+    batch is all-or-nothing.
+
+    Pass ``in_transaction=True`` when the caller already opened a transaction
+    and wants to commit it itself (used to check a snapshot and write under the
+    same write lock); errors then propagate and the caller rolls back.
+    """
+    if in_transaction:
+        for recording_id, shot_id in working.items():
+            conn.execute(
+                "UPDATE recordings SET confirmed_shot_id = ? WHERE id = ?",
+                (shot_id, recording_id),
+            )
+        if before_commit is not None:
+            before_commit(conn)
+        conn.commit()
+        return
+
+    ready = False
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for recording_id, shot_id in working.items():
+            conn.execute(
+                "UPDATE recordings SET confirmed_shot_id = ? WHERE id = ?",
+                (shot_id, recording_id),
+            )
+        if before_commit is not None:
+            before_commit(conn)
+        conn.commit()
+        ready = True
+    finally:
+        if not ready:
+            conn.rollback()

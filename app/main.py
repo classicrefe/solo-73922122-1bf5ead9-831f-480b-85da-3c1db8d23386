@@ -12,6 +12,11 @@ from fastapi import Depends, FastAPI, HTTPException, Response, status
 from . import db
 from .engine import Span, build_plan, candidate_slots, line_spans, make_shots, overlaps
 from .models import (
+    BatchApplyIn,
+    BatchApplyOut,
+    BatchConfirmIn,
+    BatchOpResultOut,
+    BatchUndoIn,
     ConfirmIn,
     LineIn,
     LineOut,
@@ -26,6 +31,11 @@ from .models import (
 
 DB_PATH = os.environ.get("DB_PATH", "data/tracking.db")
 database = db.Database(DB_PATH)
+
+# How many times a batch may re-read its base when another edit lands between
+# solving and committing.  A retry re-solves a batch of at most 24 ops, which
+# is cheap; five tries keeps spurious 409s rare even under heavy contention.
+_BATCH_MAX_ATTEMPTS = 5
 
 
 @asynccontextmanager
@@ -330,12 +340,13 @@ def delete_line(
 
 
 def _explain_confirmation(
-    conn: sqlite3.Connection, track: dict[str, Any], rec: dict[str, Any], shot_id: int
+    track: dict[str, Any], rec: dict[str, Any], shot_id: int
 ) -> str | None:
-    """Return why a confirmation cannot be honoured right now, else None."""
-    shot = db.get_shot(conn, track["id"], shot_id)
-    if shot is None or not shot["active"]:
-        return f"镜头 {shot_id} 不在新片中"
+    """Return why a confirmation cannot be honoured right now, else None.
+
+    Everything is read from the in-memory track snapshot, so a batch can feed
+    each operation the pairings left by the ones before it.
+    """
     shots = make_shots(track["shots"])
     target = next((s for s in shots if s.id == shot_id), None)
     if target is None:
@@ -396,10 +407,10 @@ def confirm_recording(
     rec = db.get_recording(conn, track_id, recording_id)
     if rec is None:
         raise HTTPException(status_code=404, detail=f"录音 {recording_id} 不存在")
-    reason = _explain_confirmation(conn, track, rec, body.shot_id)
+    reason = _explain_confirmation(track, rec, body.shot_id)
     if reason is not None:
         raise HTTPException(status_code=409, detail=reason)
-    db.set_confirmation(conn, recording_id, body.shot_id)
+    _commit_pairing_change(conn, track_id, recording_id, body.shot_id)
     return _detail(_load_track(conn, track_id))
 
 
@@ -416,5 +427,266 @@ def undo_confirmation(
     rec = db.get_recording(conn, track_id, recording_id)
     if rec is None:
         raise HTTPException(status_code=404, detail=f"录音 {recording_id} 不存在")
-    db.set_confirmation(conn, recording_id, None)
+    _commit_pairing_change(conn, track_id, recording_id, None)
     return _detail(_load_track(conn, track_id))
+
+
+def _commit_pairing_change(
+    conn: sqlite3.Connection,
+    track_id: int,
+    recording_id: int,
+    shot_id: int | None,
+    attempts: int = 5,
+) -> None:
+    """Write one pairing, re-validating if the track changed underneath.
+
+    The reason the pairing is allowed was computed from a snapshot; if another
+    editor changes the cut or the pairings before this write lands, the
+    snapshot no longer applies.  Re-read under the write lock and re-check the
+    rule (confirm) instead of blindly writing a pairing that may now clash.
+    """
+    for _ in range(attempts):
+        track = _load_track(conn, track_id)
+        snapshot = _schedule_inputs(track)
+        if shot_id is not None:
+            rec = next((r for r in track["recordings"] if r["id"] == recording_id), None)
+            # Another editor may have removed the recording in the meantime.
+            if rec is None:
+                raise HTTPException(status_code=404, detail=f"录音 {recording_id} 不存在")
+            reason = _explain_confirmation(track, rec, shot_id)
+            if reason is not None:
+                raise HTTPException(status_code=409, detail=reason)
+        try:
+            _apply_or_detect_moved(conn, track_id, snapshot, {recording_id: shot_id})
+            return
+        except _BaseMoved:
+            continue
+    raise HTTPException(status_code=409, detail="排轨正被其他剪辑反复改动，请重试")
+
+
+@app.post(
+    "/tracks/{track_id}/confirmations/batch",
+    response_model=BatchApplyOut,
+    tags=["确认"],
+    summary="批量确认 / 撤销（只重新排轨一次）",
+    description=(
+        "把编辑连着做的一串确认与撤销合成一次请求，每批最多 24 笔，按列表顺序执行。\n\n"
+        "* 起点是整批写入那一刻的镜头、台词与已有搭配；同一录音可在本批内多次操作。\n"
+        "* 每一笔都能看到前面**成功**的改动。确认沿用单笔确认的规则"
+        "（素材一致、源区间完整入镜、避开台词与其他已确认录音）。\n"
+        "* 某一笔被拒只记录原因，并保留处理该笔之前的搭配，继续下一笔。\n"
+        "* 全部处理完后，成功的改动在同一事务里一起落库；写库失败整批回退（500）。\n"
+        "* 整批只算一次排轨：响应里的 `plan` 是提交后的最新结果。"
+    ),
+    responses={404: {"description": "排轨或录音/镜头不存在"}},
+)
+def apply_confirmation_batch(
+    track_id: int,
+    body: BatchApplyIn,
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> BatchApplyOut:
+    # Scheduling runs without any lock, so other editors can keep submitting
+    # while this batch is solved.  The snapshot is re-checked under a write
+    # transaction just before committing: if the cut or the pairings moved on
+    # meanwhile, the batch is re-solved from the new base so it really starts
+    # from "the moment of the write".
+    for _ in range(_BATCH_MAX_ATTEMPTS):
+        track = _load_track(conn, track_id)
+        snapshot = _schedule_inputs(track)
+        by_id = {int(r["id"]): r for r in track["recordings"]}
+        original = {rec_id: rec["confirmed_shot_id"] for rec_id, rec in by_id.items()}
+        working = dict(original)
+        touched: list[int] = []
+        results: list[BatchOpResultOut] = []
+
+        for index, operation in enumerate(body.operations):
+            if isinstance(operation, BatchConfirmIn):
+                results.append(
+                    _apply_batch_confirm(track, by_id, working, touched, index, operation)
+                )
+            else:
+                results.append(
+                    _apply_batch_undo(by_id, working, touched, index, operation)
+                )
+
+        changes = {
+            rec_id: working[rec_id]
+            for rec_id in touched
+            if working[rec_id] != original[rec_id]
+        }
+        try:
+            current = _apply_or_detect_moved(conn, track_id, snapshot, changes)
+        except _BaseMoved:
+            continue
+        except Exception as exc:  # noqa: BLE001 - any write failure rolls back
+            raise HTTPException(
+                status_code=500,
+                detail=f"整批写入失败，已全部回退：{exc}",
+            ) from exc
+
+        # Only one schedule pass: build the plan once, from exactly the state
+        # that was committed.
+        committed = {
+            **current,
+            "recordings": [
+                {**row, "confirmed_shot_id": working[int(row["id"])]}
+                for row in current["recordings"]
+            ],
+        }
+        plan = PlanOut(**build_plan(committed))
+        applied = sum(1 for r in results if r.ok)
+        return BatchApplyOut(
+            track_id=track_id,
+            applied_count=applied,
+            rejected_count=len(results) - applied,
+            results=results,
+            plan=plan,
+        )
+
+    raise HTTPException(
+        status_code=409,
+        detail="排轨在批次处理期间被其他剪辑反复改动，请重试",
+    )
+
+
+class _BaseMoved(Exception):
+    """The cut or the stored pairings changed between solving and committing."""
+
+
+def _schedule_inputs(track: dict[str, Any]) -> tuple:
+    """Everything a schedule or a pairing check depends on, for the commit check.
+
+    Confirmed shot ids are compared by value: re-confirming a take onto the
+    shot it already has is not a change, so it does not force a re-solve.
+    """
+    shots = tuple(
+        (
+            int(s["id"]),
+            s["shot_no"],
+            s["material_no"],
+            int(s["src_in_ms"]),
+            int(s["src_out_ms"]),
+            int(s["film_in_ms"]),
+            int(s["active"]),
+        )
+        for s in track["shots"]
+    )
+    lines = tuple(
+        (int(line["id"]), int(line["start_ms"]), int(line["end_ms"]))
+        for line in track["lines"]
+    )
+    pairings = tuple(
+        (int(rec["id"]), rec["confirmed_shot_id"]) for rec in track["recordings"]
+    )
+    return shots, lines, pairings
+
+
+def _apply_or_detect_moved(
+    conn: sqlite3.Connection,
+    track_id: int,
+    snapshot: tuple,
+    changes: dict[int, int | None],
+) -> dict[str, Any]:
+    """Commit the changes iff the base is unchanged since the snapshot.
+
+    Returns the freshly read track on success; raises ``_BaseMoved`` without
+    writing anything if another writer got there first.
+    """
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        current = _load_track(conn, track_id)
+        if _schedule_inputs(current) != snapshot:
+            conn.rollback()
+            raise _BaseMoved
+        db.apply_confirmations(conn, changes, database.before_commit, in_transaction=True)
+        return current
+    except _BaseMoved:
+        raise
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def _mark_touched(touched: list[int], recording_id: int) -> None:
+    if recording_id not in touched:
+        touched.append(recording_id)
+
+
+def _apply_batch_confirm(
+    track: dict[str, Any],
+    by_id: dict[int, dict[str, Any]],
+    working: dict[int, int | None],
+    touched: list[int],
+    index: int,
+    operation: BatchConfirmIn,
+) -> BatchOpResultOut:
+    rec = by_id.get(operation.recording_id)
+    previous = working.get(operation.recording_id)
+    if rec is None:
+        return BatchOpResultOut(
+            index=index,
+            op="confirm",
+            recording_id=operation.recording_id,
+            shot_id=operation.shot_id,
+            ok=False,
+            reason=f"录音 {operation.recording_id} 不存在",
+            confirmed_shot_id=previous,
+        )
+    # Validate against the pairings left by earlier successful operations.
+    view = {
+        "shots": track["shots"],
+        "lines": track["lines"],
+        "recordings": [
+            {**row, "confirmed_shot_id": working[row["id"]]}
+            for row in track["recordings"]
+        ],
+    }
+    reason = _explain_confirmation(view, rec, operation.shot_id)
+    if reason is not None:
+        return BatchOpResultOut(
+            index=index,
+            op="confirm",
+            recording_id=operation.recording_id,
+            shot_id=operation.shot_id,
+            ok=False,
+            reason=reason,
+            confirmed_shot_id=previous,
+        )
+    working[operation.recording_id] = operation.shot_id
+    _mark_touched(touched, operation.recording_id)
+    return BatchOpResultOut(
+        index=index,
+        op="confirm",
+        recording_id=operation.recording_id,
+        shot_id=operation.shot_id,
+        ok=True,
+        confirmed_shot_id=previous,
+    )
+
+
+def _apply_batch_undo(
+    by_id: dict[int, dict[str, Any]],
+    working: dict[int, int | None],
+    touched: list[int],
+    index: int,
+    operation: BatchUndoIn,
+) -> BatchOpResultOut:
+    previous = working.get(operation.recording_id)
+    if operation.recording_id not in by_id:
+        return BatchOpResultOut(
+            index=index,
+            op="undo",
+            recording_id=operation.recording_id,
+            ok=False,
+            reason=f"录音 {operation.recording_id} 不存在",
+            confirmed_shot_id=previous,
+        )
+    working[operation.recording_id] = None
+    _mark_touched(touched, operation.recording_id)
+    return BatchOpResultOut(
+        index=index,
+        op="undo",
+        recording_id=operation.recording_id,
+        ok=True,
+        confirmed_shot_id=previous,
+    )
