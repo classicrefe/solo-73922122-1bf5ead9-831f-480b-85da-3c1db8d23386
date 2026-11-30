@@ -1,0 +1,38 @@
+{
+  "title": "第三集 重剪版",
+  "shots": [
+    {
+      "shot_no": "S01",
+      "material_no": "M1",
+      "src_in_ms": 0,
+      "src_out_ms": 20000,
+      "film_in_ms": 0
+    },
+    {
+      "shot_no": "S02",
+      "material_no": "M2",
+      "src_in_ms": 50000,
+      "src_out_ms": 80000,
+      "film_in_ms": 20000
+    },
+    {
+      "shot_no": "S03",
+      "material_no": "M1",
+      "src_in_ms": 10000,
+      "src_out_ms": 30000,
+      "film_in_ms": 60000
+    }
+  ],
+  "lines": [
+    { "start_ms": 23000, "end_ms": 24500, "text": "旁白 A" },
+    { "start_ms": 36000, "end_ms": 37000, "text": "旁白 B" }
+  ],
+  "recordings": [
+    { "label": "R1", "material_no": "M1", "src_start_ms": 1000, "duration_ms": 4000 },
+    { "label": "R2", "material_no": "M2", "src_start_ms": 55000, "duration_ms": 6000 },
+    { "label": "R3", "material_no": "M2", "src_start_ms": 52000, "duration_ms": 5000 },
+    { "label": "R4", "material_no": "M1", "src_start_ms": 16000, "duration_ms": 3000 },
+    { "label": "R5", "material_no": "M2", "src_start_ms": 70000, "duration_ms": 4000 },
+    { "label": "R6", "material_no": "M1", "src_start_ms": 11000, "duration_ms": 3000 }
+  ]
+}
